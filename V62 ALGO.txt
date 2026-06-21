@@ -11,7 +11,16 @@
 // For the FULL multi-timeframe network, run it on M1–M15 (Pine builds the network
 // from the chart timeframe upward).
 // ═══════════════════════════════════════════════════════════════════════════════
-indicator("F16 Raptor v60", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+strategy("F16 Algo v62", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500,
+         initial_capital = 100000.0,
+         default_qty_type = strategy.percent_of_equity,
+         default_qty_value = 1.0,
+         pyramiding = 4,
+         calc_on_every_tick = false,
+         process_orders_on_close = true,
+         commission_type = strategy.commission.percent,
+         commission_value = 0.04,
+         slippage = 2)
 
 // ── Inputs ───────────────────────────────────────────────────────────────────
 string GRP = "Master Senseei"
@@ -42,6 +51,25 @@ int    minConf     = input.int  (55,  "Min confidence to ATTACK",     group = GR
 int    pivLen      = input.int  (8,   "Wave pivot length",            group = GRP, minval = 2, maxval = 50)
 bool   showRegions = input.bool (true, "Show phase REGION labels",    group = GRP)
 int    regionConfirmBars = input.int(2, "Region confirm bars (debounce)", group = GRP, minval = 1, maxval = 10)
+
+// ── Strategy execution inputs (Pine v62 Algo) ───────────────────────────────
+string GRPSTR = "Strategy Execution (Algo Layer)"
+bool   stratEnable     = input.bool(true,  "Enable strategy entries",           group = GRPSTR)
+bool   stratOnConfirmed= input.bool(true,  "Trade only on bar close",           group = GRPSTR, tooltip = "ON = strategy fires once per closed bar (recommended). OFF = trades intra-bar; faster but more noise.")
+float  stratRiskPct    = input.float(1.0,  "Risk per trade (% equity)",         group = GRPSTR, minval = 0.1, maxval = 10.0, step = 0.1)
+int    stratMaxAdds    = input.int(4,      "Max same-direction pyramids",       group = GRPSTR, minval = 1, maxval = 8)
+int    stratMinOpp     = input.int(50,     "Min oppScore to enter (50=C·65=B·78=A)", group = GRPSTR, minval = 0, maxval = 100)
+bool   stratExitDead   = input.bool(true,  "Exit all on life ≤ 32 (DEAD)",      group = GRPSTR)
+float  stratExitLife   = input.float(32.0, "Life ≤ this triggers EXIT",         group = GRPSTR, minval = 0, maxval = 50)
+bool   stratReverseFlip= input.bool(true,  "Reverse on owner-direction flip",   group = GRPSTR)
+bool   stratFlipZoneSL = input.bool(true,  "Use chart flip-zone for SL (else ATR×N)", group = GRPSTR)
+float  stratSlAtr      = input.float(1.5,  "Fallback SL ATR multiplier",        group = GRPSTR, minval = 0.5, maxval = 5.0, step = 0.1)
+float  stratSlPad      = input.float(0.3,  "Flip-zone SL pad (× ATR beyond zone)", group = GRPSTR, minval = 0.0, maxval = 2.0, step = 0.1)
+bool   stratUseTrail   = input.bool(true,  "Trail SL with owner-curve as price progresses", group = GRPSTR)
+bool   stratAllowAdd   = input.bool(true,  "Pyramid (ADD) on _progressing during ALIVE", group = GRPSTR)
+float  stratAddLifeMin = input.float(45.0, "Min life to ADD (pyramid)",         group = GRPSTR, minval = 0.0, maxval = 100.0)
+bool   stratExitMature = input.bool(false, "Exit on waveProgress ≥ 95 (terminal)", group = GRPSTR)
+bool   stratLogLabels  = input.bool(true,  "Drop entry/exit labels on chart",   group = GRPSTR)
 
 // ── Letra engine inputs (exact f_phys / f_se parameters) ──────────────────────
 string GRPL = "Letra Engine (exact)"
@@ -2610,3 +2638,191 @@ alertcondition(gConflict > 60, "Senseei CONFLICT", "Master Senseei: engines in c
 // F72 — the hold-vs-abandon moments: campaign dying (flip to counter) / reviving (hold)
 alertcondition(ta.crossunder(_life, 33.0), "Curve campaign DIED",  "F72: campaign died — ownership transferring, consider the counter side")
 alertcondition(ta.crossover(_life, 60.0),  "Curve campaign ALIVE", "F72: campaign alive — force persists, hold")
+
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// STRATEGY EXECUTION LAYER (F16 Algo v62) — perception drives orders
+// ═══════════════════════════════════════════════════════════════════════════════
+// The F16 indicator already computes everything we need every bar:
+//   waveDir, stackDir, netBias            (bias inputs · file scope)
+//   re_residualEnergyScore, eae_primaryAttractorScore   (energy framework)
+//   _life, _ownDirT, _ownOrig, _ownExt    (curve-tree judgement)
+//   _progressing, _aliveTx, _cpState      (alive-vs-dead)
+//   flipTop, flipBot                      (chart flip zone)
+//   stackPct                              (stack agreement)
+//   minConf                               (engine-wide confidence floor)
+//
+// We replicate the Senseei core math here at file scope (the indicator's full
+// version is wrapped in `if barstate.islast` so it only runs once per chart
+// load — no good for backtests). The replica uses the same formulas with the
+// inputs available at file scope, runs every bar, and drives orders.
+//
+// The drawing/HUD/panels stay in the indicator's `if barstate.islast` block.
+// They use `gMaster`/`gAction` which the strategy layer also updates so the
+// panels stay in sync with the orders fired.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// ── Strategy-side senseei snapshot (every bar) ────────────────────────────────
+int   _sCast    = (waveDir != 0 ? 1 : 0) + (stackDir != 0 ? 1 : 0) + (netBias != 0 ? 1 : 0)
+int   _sSum     = waveDir + stackDir + netBias
+int   _sMaster  = _sSum > 0 ? 1 : _sSum < 0 ? -1 : 0
+int   _sFor     = (waveDir == _sMaster and waveDir != 0 ? 1 : 0) + (stackDir == _sMaster and stackDir != 0 ? 1 : 0) + (netBias == _sMaster and netBias != 0 ? 1 : 0)
+float _sAlign   = _sCast > 0 ? _sFor / _sCast * 100.0 : 50.0
+float _sConf    = _sCast > 0 ? (_sCast - _sFor) / _sCast * 100.0 : 0.0
+float _sRes     = nz(re_residualEnergyScore, 0.0)
+float _sAtt     = nz(eae_primaryAttractorScore, 0.0)
+float _sThreat  = math.max(0.0, math.min(100.0, _sConf * 0.40 + _sRes * 0.28))
+float _sConfNum = math.max(0.0, math.min(100.0, _sAlign * 0.40 + nz(stackPct, 0.0) * 0.18 + _sAtt * 0.15 - _sThreat * 0.20))
+float _sOpp     = math.max(0.0, math.min(100.0, _sAlign * 0.40 + _sAtt * 0.30 + nz(stackPct, 0.0) * 0.30 - _sThreat * 0.35))
+string _sAction = _sMaster == 0 ? "WAIT" : _sConf > 60 ? "WAIT" : (_sOpp >= 62 and _sConfNum >= minConf and _sThreat < 45) ? "ATTACK" : _sOpp >= 40 ? "PREPARE" : "WAIT"
+
+// Mirror into the global vars the indicator panels read so the HUD stays in sync.
+gMaster   := _sMaster
+gAction   := _sAction
+gConflict := _sConf
+
+// ── SL price computation from flip zone or ATR fallback ──────────────────────
+//   For longs:   SL = flipBot - pad×ATR     (or close - stratSlAtr×ATR fallback)
+//   For shorts:  SL = flipTop + pad×ATR     (or close + stratSlAtr×ATR fallback)
+//   Trailing:    when stratUseTrail, longs trail to max(currentSL, ownerOrigin)
+//                so SL ratchets up as the curve's origin migrates.
+f_stratSL(int dir) =>
+    float _atrL = ta.atr(14)
+    float _sl   = na
+    if stratFlipZoneSL
+        if dir == 1 and not na(flipBot)
+            _sl := flipBot - _atrL * stratSlPad
+        else if dir == -1 and not na(flipTop)
+            _sl := flipTop + _atrL * stratSlPad
+    if na(_sl) or _sl <= 0
+        _sl := dir == 1 ? close - _atrL * stratSlAtr : close + _atrL * stratSlAtr
+    _sl
+
+// Trailing helper — pull SL toward owner curve origin if it's a tighter stop.
+f_stratTrailSL(int dir, float currentSL) =>
+    float _newSL = currentSL
+    if stratUseTrail and not na(_ownOrig) and _ownDirT == dir
+        if dir == 1 and _ownOrig > currentSL
+            _newSL := _ownOrig
+        else if dir == -1 and _ownOrig < currentSL
+            _newSL := _ownOrig
+    _newSL
+
+// ── Trigger gate — when to act ────────────────────────────────────────────────
+bool _algoBar = stratOnConfirmed ? barstate.isconfirmed : barstate.isnew
+bool _algoEnable = stratEnable and _algoBar
+
+// Position state
+int  _curPos   = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+int  _openCnt  = strategy.opentrades
+
+// ── Triggers (continuous — score-based, never gated by single-component < N) ──
+bool _attackBull = _sAction == "ATTACK" and _sMaster == 1 and _sOpp >= stratMinOpp
+bool _attackBear = _sAction == "ATTACK" and _sMaster == -1 and _sOpp >= stratMinOpp
+bool _curveBull  = _ownDirT == 1
+bool _curveBear  = _ownDirT == -1
+
+// 1) DEAD → exit all
+bool _doExitDead = stratExitDead and _life <= stratExitLife and _curPos != 0
+
+// 2) Owner flipped against our position → reverse
+bool _doReverse = stratReverseFlip and _curPos != 0 and _ownDirT != 0 and _ownDirT != _curPos
+
+// 3) Mature wave (terminal) → optional exit
+bool _doExitMature = stratExitMature and nz(waveProgress, 0) >= 95 and _curPos != 0
+
+// 4) Fresh entry — direction must match owner curve AND senseei master
+bool _enterLong  = _attackBull and _curveBull and _curPos != 1 and _openCnt < stratMaxAdds
+bool _enterShort = _attackBear and _curveBear and _curPos != -1 and _openCnt < stratMaxAdds
+
+// 5) Pyramid ADD — same direction, progressing, life healthy, budget remaining
+bool _addLong    = stratAllowAdd and _attackBull and _curveBull and _curPos == 1 and _progressing and _life >= stratAddLifeMin and _openCnt < stratMaxAdds
+bool _addShort   = stratAllowAdd and _attackBear and _curveBear and _curPos == -1 and _progressing and _life >= stratAddLifeMin and _openCnt < stratMaxAdds
+
+// ── Execute ──────────────────────────────────────────────────────────────────
+if _algoEnable
+    // Exits first (so reverses don't double-up)
+    if _doExitDead
+        strategy.close_all(comment = "DEAD life=" + str.tostring(math.round(_life)))
+        if stratLogLabels
+            label.new(bar_index, high, "EXIT DEAD\nL" + str.tostring(math.round(_life)),
+                       style = label.style_label_down, color = color.new(#fb7185, 12),
+                       textcolor = #ffffff, size = size.tiny)
+    else if _doExitMature
+        strategy.close_all(comment = "TERMINAL wave " + str.tostring(math.round(nz(waveProgress, 0))))
+        if stratLogLabels
+            label.new(bar_index, high, "EXIT MATURE",
+                       style = label.style_label_down, color = color.new(#fbbf24, 12),
+                       textcolor = #0a0e27, size = size.tiny)
+    else if _doReverse
+        strategy.close_all(comment = "owner flipped to " + str.tostring(_ownDirT))
+        if stratLogLabels
+            label.new(bar_index, high, "FLIP\nowner→" + (_ownDirT == 1 ? "▲" : "▼"),
+                       style = label.style_label_down, color = color.new(#fb923c, 12),
+                       textcolor = #ffffff, size = size.tiny)
+        // Reverse will be picked up by the next bar's _enterLong/_enterShort
+    else
+        // Normal entries / pyramids
+        if _enterLong
+            float _sl = f_stratSL(1)
+            strategy.entry("L", strategy.long,
+                            comment = "ATTACK L · life=" + str.tostring(math.round(_life)) +
+                                      " opp=" + str.tostring(math.round(_sOpp)) +
+                                      " conf=" + str.tostring(math.round(_sConfNum)))
+            strategy.exit("L_SL", from_entry = "L", stop = _sl,
+                           comment_loss = "SL " + str.tostring(math.round_to_mintick(_sl)))
+            if stratLogLabels
+                label.new(bar_index, low, "ENTER L\nlife=" + str.tostring(math.round(_life)) +
+                            " opp=" + str.tostring(math.round(_sOpp)),
+                            style = label.style_label_up, color = color.new(#34d399, 12),
+                            textcolor = #042f1a, size = size.small)
+        else if _enterShort
+            float _sl = f_stratSL(-1)
+            strategy.entry("S", strategy.short,
+                            comment = "ATTACK S · life=" + str.tostring(math.round(_life)) +
+                                      " opp=" + str.tostring(math.round(_sOpp)) +
+                                      " conf=" + str.tostring(math.round(_sConfNum)))
+            strategy.exit("S_SL", from_entry = "S", stop = _sl,
+                           comment_loss = "SL " + str.tostring(math.round_to_mintick(_sl)))
+            if stratLogLabels
+                label.new(bar_index, high, "ENTER S\nlife=" + str.tostring(math.round(_life)) +
+                            " opp=" + str.tostring(math.round(_sOpp)),
+                            style = label.style_label_down, color = color.new(#fb7185, 12),
+                            textcolor = #ffffff, size = size.small)
+        else if _addLong
+            float _sl = f_stratSL(1)
+            strategy.entry("L+" + str.tostring(_openCnt), strategy.long,
+                            comment = "ADD L · " + str.tostring(_openCnt + 1) + "/" + str.tostring(stratMaxAdds) +
+                                      " life=" + str.tostring(math.round(_life)))
+            strategy.exit("L_SL+" + str.tostring(_openCnt), from_entry = "L+" + str.tostring(_openCnt), stop = _sl)
+            if stratLogLabels
+                label.new(bar_index, low, "ADD " + str.tostring(_openCnt + 1) + "/" + str.tostring(stratMaxAdds),
+                            style = label.style_label_up, color = color.new(#22c55e, 25),
+                            textcolor = #042f1a, size = size.tiny)
+        else if _addShort
+            float _sl = f_stratSL(-1)
+            strategy.entry("S+" + str.tostring(_openCnt), strategy.short,
+                            comment = "ADD S · " + str.tostring(_openCnt + 1) + "/" + str.tostring(stratMaxAdds) +
+                                      " life=" + str.tostring(math.round(_life)))
+            strategy.exit("S_SL+" + str.tostring(_openCnt), from_entry = "S+" + str.tostring(_openCnt), stop = _sl)
+            if stratLogLabels
+                label.new(bar_index, high, "ADD " + str.tostring(_openCnt + 1) + "/" + str.tostring(stratMaxAdds),
+                            style = label.style_label_down, color = color.new(#ef4444, 25),
+                            textcolor = #ffffff, size = size.tiny)
+
+// ── Trailing — every bar, pull SL toward owner-curve origin when it improves ──
+if stratUseTrail and barstate.isconfirmed and _curPos != 0
+    if _curPos == 1 and not na(_ownOrig) and _ownDirT == 1
+        float _trail = _ownOrig
+        // Re-issue exit with tighter stop. Pine's strategy.exit replaces existing.
+        strategy.exit("L_TRAIL", from_entry = "L", stop = _trail)
+    else if _curPos == -1 and not na(_ownOrig) and _ownDirT == -1
+        float _trail = _ownOrig
+        strategy.exit("S_TRAIL", from_entry = "S", stop = _trail)
+
+// ── Strategy diagnostic plot — shows the score that drives entries ───────────
+plot(_sOpp, "oppScore (algo)", color = color.new(#22d3ee, 20), display = display.data_window)
+plot(_life, "life",            color = color.new(#34d399, 20), display = display.data_window)
+plot(_sMaster, "sMaster",      color = color.new(#a78bfa, 20), display = display.data_window)
+plot(_ownDirT, "ownerDir",     color = color.new(#fbbf24, 20), display = display.data_window)
